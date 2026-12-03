@@ -56,13 +56,13 @@ dev = [
   "pytest-cov>=4.0.0",
   "ruff>=0.8.0",
   "django-modeltranslation<1,>=0.18",
-  "deepl<2,>=1.0.0",
+  "deepl>=1.21.0,<3",
 ]
 deepl = [
-  "deepl<2,>=1.0.0,<2",
+  "deepl>=1.21.0,<3",
 ]
 modeltranslation = [
-  "django-modeltranslation<1,>=0.18,<1",
+  "django-modeltranslation>=0.18,<1",
 ]
 
 [tool.setuptools]

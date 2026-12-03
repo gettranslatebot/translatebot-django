@@ -154,11 +154,22 @@ class DeepLProvider(TranslationProvider):
 
     def __init__(self, api_key):
         self._deepl = _get_deepl_module()
-        self._translator = self._deepl.Translator(api_key)
+        self._translator = self._deepl.DeepLClient(api_key)
 
     def translate(
         self, texts, target_lang, context=None, comments=None, source_lang=None
     ):
+        if not texts:
+            return []
+        # deepl 2.x rejects a batch that contains an empty string, so translate
+        # only the non-empty texts; an empty text translates to itself.
+        if "" in texts:
+            non_empty = [t for t in texts if t]
+            translated = iter(
+                self.translate(non_empty, target_lang, source_lang=source_lang)
+            )
+            return [next(translated) if t else "" for t in texts]
+
         deepl_lang = django_to_deepl_target(target_lang)
         # Without it DeepL detects the language per text, and short strings
         # are often misdetected (Croatian as Serbian or Slovenian), which

@@ -231,8 +231,8 @@ def test_deepl_translate_strips_trailing_dot():
     """Strip trailing dot added by DeepL when source has none."""
     provider = DeepLProvider(api_key="test-key")
 
-    sources = ["Hello", "World", "Done.", ".", "OK", ""]
-    raw_translations = ["Hallo.", "Welt.", "Fertig.", ".", "Gut", ""]
+    sources = ["Hello", "World", "Done.", ".", "OK"]
+    raw_translations = ["Hallo.", "Welt.", "Fertig.", ".", "Gut"]
 
     mock_results = []
     for text in raw_translations:
@@ -249,8 +249,32 @@ def test_deepl_translate_strips_trailing_dot():
         "Fertig.",  # source has dot, translation dot -> kept
         ".",  # source is just a dot -> kept
         "Gut",  # neither has dot -> no change
-        "",  # empty strings -> no change
     ]
+
+
+def test_deepl_translate_skips_empty_texts():
+    """Empty texts are not sent to DeepL (deepl 2.x rejects them)."""
+    provider = DeepLProvider(api_key="test-key")
+    results = [MagicMock(text="Hallo"), MagicMock(text="Welt")]
+    provider._translator.translate_text = MagicMock(return_value=results)
+
+    assert provider.translate(["", "Hello", "", "World"], "de", source_lang="en") == [
+        "",
+        "Hallo",
+        "",
+        "Welt",
+    ]
+    args, kwargs = provider._translator.translate_text.call_args
+    assert args[0] == ["Hello", "World"]
+    assert kwargs["source_lang"] == "EN"
+
+
+def test_deepl_translate_all_empty_texts_skips_api():
+    provider = DeepLProvider(api_key="test-key")
+    provider._translator.translate_text = MagicMock()
+
+    assert provider.translate(["", ""], "de") == ["", ""]
+    provider._translator.translate_text.assert_not_called()
 
 
 def test_deepl_translate_uses_mapped_lang(mocker):
