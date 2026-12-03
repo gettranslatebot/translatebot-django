@@ -154,7 +154,7 @@ class DeepLProvider(TranslationProvider):
 
     def __init__(self, api_key):
         self._deepl = _get_deepl_module()
-        self._translator = self._deepl.Translator(api_key)
+        self._translator = self._deepl.DeepLClient(api_key)
 
     def translate(
         self, texts, target_lang, context=None, comments=None, source_lang=None

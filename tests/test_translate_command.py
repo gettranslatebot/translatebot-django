@@ -2450,7 +2450,7 @@ def test_command_deepl_provider_end_to_end(sample_po_file, settings, mocker):
     mock_translator = MagicMock()
     mock_translator.translate_text.return_value = [mock_result_1, mock_result_2]
 
-    mocker.patch("deepl.Translator", return_value=mock_translator)
+    mocker.patch("deepl.DeepLClient", return_value=mock_translator)
 
     out = StringIO()
     call_command("translate", target_lang="nl", stdout=out)
@@ -2482,7 +2482,7 @@ def test_command_deepl_translating_md_warning(
     mock_result.text = "Vertaald"
     mock_translator = MagicMock()
     mock_translator.translate_text.return_value = [mock_result, mock_result]
-    mocker.patch("deepl.Translator", return_value=mock_translator)
+    mocker.patch("deepl.DeepLClient", return_value=mock_translator)
 
     out = StringIO()
     call_command("translate", target_lang="nl", stdout=out)
@@ -2519,7 +2519,7 @@ def test_command_deepl_per_app_translating_md_warning(tmp_path, settings, mocker
     mock_result.text = "Diagnose"
     mock_translator = MagicMock()
     mock_translator.translate_text.return_value = [mock_result]
-    mocker.patch("deepl.Translator", return_value=mock_translator)
+    mocker.patch("deepl.DeepLClient", return_value=mock_translator)
 
     out = StringIO()
     call_command("translate", target_lang="nl", stdout=out)
@@ -2579,7 +2579,7 @@ def test_deepl_provider_works_without_litellm(
     mock_translator.translate_text.side_effect = lambda texts, **_kw: [
         MagicMock(text=f"translated: {t}") for t in texts
     ]
-    mocker.patch("deepl.Translator", return_value=mock_translator)
+    mocker.patch("deepl.DeepLClient", return_value=mock_translator)
 
     out = StringIO()
     call_command("translate", target_lang="nl", stdout=out)

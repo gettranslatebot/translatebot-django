@@ -401,7 +401,7 @@ def test_command_deepl_fills_extra_plural_forms(temp_locale_dir, settings, mocke
         MagicMock(text="ph0@tb.x plik"),
         MagicMock(text="ph0@tb.x pliki"),
     ]
-    mocker.patch("deepl.Translator", return_value=translator)
+    mocker.patch("deepl.DeepLClient", return_value=translator)
 
     call_command("translate", target_lang="pl")
 
@@ -430,7 +430,7 @@ def test_command_plural_split_across_batches(temp_locale_dir, settings, mocker):
     translator.translate_text.side_effect = lambda texts, **_: [
         MagicMock(text=f"T:{t}") for t in texts
     ]
-    mocker.patch("deepl.Translator", return_value=translator)
+    mocker.patch("deepl.DeepLClient", return_value=translator)
     saved_keys = []
     real_save = Command._save_po_translations
 
@@ -460,7 +460,7 @@ def test_command_rejects_wrong_translation_count(sample_po_file, settings, mocke
     settings.TRANSLATEBOT_PROVIDER = "deepl"
     translator = MagicMock()
     translator.translate_text.return_value = [MagicMock(text="Hallo")]
-    mocker.patch("deepl.Translator", return_value=translator)
+    mocker.patch("deepl.DeepLClient", return_value=translator)
     mocker.patch(
         "translatebot_django.providers.deepl.DeepLProvider.translate",
         return_value=["Hallo"],
