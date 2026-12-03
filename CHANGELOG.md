@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The `deepl` extra supports deepl-python 2.x (`deepl>=1.21.0,<3`). The DeepL provider uses `deepl.DeepLClient`, since 2.0 removed `deepl.Translator`.
+- The `deepl` extra supports deepl-python 2.x (`deepl>=1.21.0,<3`). The DeepL provider uses `deepl.DeepLClient`, since 2.0 removed `deepl.Translator`. The minimum supported deepl is now 1.21.0 (was 1.0.0), the first release with `DeepLClient`.
 
 ## [1.7.0] - 2026-10-26
 
