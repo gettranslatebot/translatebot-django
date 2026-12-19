@@ -222,17 +222,29 @@ class ModeltranslationBackend:
         unsynced = []
         for model in self._models(model_list):
             for field_name in self._text_fields(model):
-                q_unsynced = _q_has_content(field_name) & _q_is_empty(
-                    self._localized_fieldname(field_name, self.default_lang)
+                count = (
+                    self._plain_queryset(model)
+                    .filter(self._q_unsynced(field_name))
+                    .count()
                 )
-                for lang in self.available_langs:
-                    if lang != self.default_lang:
-                        lang_field = self._localized_fieldname(field_name, lang)
-                        q_unsynced &= ~Q(**{field_name: F(lang_field)})
-                count = self._plain_queryset(model).filter(q_unsynced).count()
                 if count:
                     unsynced.append((model, field_name, count))
         return unsynced
+
+    def _q_unsynced(self, field_name):
+        """
+        Q clause matching rows reported by ``find_unsynced_fields``: an
+        empty default-language column, and text in the original column
+        that no language column has.
+        """
+        q_unsynced = _q_has_content(field_name) & _q_is_empty(
+            self._localized_fieldname(field_name, self.default_lang)
+        )
+        for lang in self.available_langs:
+            if lang != self.default_lang:
+                lang_field = self._localized_fieldname(field_name, lang)
+                q_unsynced &= ~Q(**{field_name: F(lang_field)})
+        return q_unsynced
 
     def gather_translatable_content(self, model_list=None, only_empty=True):
         """
@@ -292,6 +304,12 @@ class ModeltranslationBackend:
                 if only_empty or self.target_lang == self.default_lang:
                     # Only translate where target field is empty or null
                     queryset = queryset.filter(_q_is_empty(target_field))
+
+                if self.target_lang == self.default_lang:
+                    # An unsynced row's default-language text is likely in
+                    # its original column: a translation would hide it
+                    # (and the warning) for good.
+                    queryset = queryset.exclude(self._q_unsynced(field_name))
 
                 for instance in queryset:
                     # Get source text from the first populated language

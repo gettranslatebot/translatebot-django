@@ -293,6 +293,24 @@ class TestModeltranslationBackendWithDB:
 
         assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
 
+    def test_backend_target_default_language_skips_unsynced_rows(self):
+        """Translating into the default language leaves unsynced rows'
+        default-language column empty: their default-language text is
+        likely in the original column, and a translation from another
+        language would hide it (and the warning) for good."""
+        backend = ModeltranslationBackend(target_lang="en")
+
+        imported = Article.objects.create(title="Pristine English", content="c")
+        Article.objects.filter(pk=imported.pk).update(
+            title_en=None, title_de="Maschinell"
+        )
+
+        items = backend.gather_translatable_content(
+            model_list=[Article], only_empty=True
+        )
+
+        assert not [i for i in items if i["field"] == "title"]
+
     def test_backend_find_unsynced_fields_none(self):
         """Rows saved through modeltranslation are never reported."""
         backend = ModeltranslationBackend(target_lang="nl")
@@ -389,12 +407,14 @@ class TestModeltranslationBackendWithDB:
         """--overwrite into the default language only fills empty columns:
         default-language text is the source, and re-translating it from
         (possibly machine-translated) other languages would degrade it."""
+        from django.utils import translation
+
         backend = ModeltranslationBackend(target_lang="en")
 
         authored = Article.objects.create(title="Original English", content="c")
         Article.objects.filter(pk=authored.pk).update(title_de="Maschinell")
-        missing = Article.objects.create(title="tmp", content="c")
-        Article.objects.filter(pk=missing.pk).update(title_en=None, title_de="Haus")
+        with translation.override("de"):
+            missing = Article.objects.create(title="Haus", content="c")
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=False
