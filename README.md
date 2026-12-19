@@ -29,7 +29,8 @@ TranslateBot adds a `translate` management command to your project. It translate
 With [django-modeltranslation](https://github.com/deschler/django-modeltranslation) installed, `python manage.py translate --models` fills the empty language columns of every registered model. Pass model names to limit it to those models.
 
 - It translates from your default language whenever that column has text, since the other languages may already be machine translations. If it's empty, the first language with content is used.
-- Rows created before you installed modeltranslation only have text in the original column. TranslateBot reads it from there.
+- Only the language columns are read, never the original column: modeltranslation leaves its value undetermined. Rows created before you installed modeltranslation have text only there. `translate` skips them with a warning. modeltranslation's `update_translation_fields` command copies the original column into the default-language column, but it does that in every row where the default-language column is empty, so rows saved while another language was active would get that language's text.
+- The default-language columns are only filled in, never overwritten, even with `--overwrite`.
 - Slug fields are slugified again and cut to their `max_length` at a word boundary. File and image fields are skipped.
 - Columns that already have a translation stay as they are unless you pass `--overwrite`.
 

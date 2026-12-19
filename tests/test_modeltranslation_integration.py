@@ -407,9 +407,8 @@ def test_translate_command_models_passes_source_lang_per_batch(
 
     Page.objects.create(title="House", slug="house")
     german_only = Page.objects.create(title="x", slug="x")
-    # rewrite(False): blank the original columns too, not just the _en ones
-    Page.objects.rewrite(False).filter(pk=german_only.pk).update(
-        title="", title_en="", title_de="Haus", slug="", slug_en="", slug_de="haus"
+    Page.objects.filter(pk=german_only.pk).update(
+        title_en="", title_de="Haus", slug_en="", slug_de="haus"
     )
 
     provider = mocker.MagicMock()
@@ -431,3 +430,30 @@ def test_translate_command_models_passes_source_lang_per_batch(
         for c in provider.translate.call_args_list
     }
     assert calls == {"en": ["House", "house"], "de": ["Haus", "haus"]}
+
+
+@pytest.mark.django_db
+def test_translate_command_models_warns_about_unsynced_rows(settings, mock_env_api_key):
+    """Rows with text only in the original column are skipped with a
+    pointer to modeltranslation's update_translation_fields."""
+    settings.TRANSLATEBOT_MODEL = "gpt-4o-mini"
+
+    article = Article.objects.create(title="Legacy", content="c")
+    Article.objects.filter(pk=article.pk).update(
+        title_en=None, content_en=None, content_de=None
+    )
+
+    out = StringIO()
+    call_command(
+        "translate",
+        target_lang=["nl", "de"],
+        models=["Article"],
+        dry_run=True,
+        stdout=out,
+    )
+
+    output = out.getvalue()
+    # The check doesn't depend on the target language: warned once per run
+    assert output.count("Article.title: 1 row(s) have text only in the original") == 1
+    assert "update_translation_fields" in output
+    assert "No untranslated model fields found" in output

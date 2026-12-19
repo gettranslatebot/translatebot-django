@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- modeltranslation backend: the original column is no longer read (#300). On save, modeltranslation writes the active language's value into it, so it doesn't hold the default language. Since 1.3.3 this caused two bugs:
+  - Translating into the default language skipped every row whose original column had text, so rows saved in another language were never translated (`model_fields_found: 0`).
+  - Translating into other languages, a row with an empty default-language column had its original column sent as default-language text, then copied into the default-language column. If the row was saved while another language was active, that column now holds text in the wrong language. If you ran `translate` with 1.3.3–1.7.0, check the default-language columns of rows that had no default-language text before that run.
+- Rows with text only in the original column (created before modeltranslation was installed) are skipped with a warning. modeltranslation's `update_translation_fields` command copies the original column into the default-language column, but in every row where that column is empty, including rows saved while another language was active.
+- `--overwrite` never overwrites default-language columns: they are the source text. Since 1.3.3 this held only for rows whose original column had text.
+- Translating into the default language no longer writes the original column.
+
 ### Changed
 
 - The `deepl` extra supports deepl-python 2.x (`deepl>=1.21.0,<3`). The DeepL provider uses `deepl.DeepLClient`, since 2.0 removed `deepl.Translator`. The minimum supported deepl is now 1.21.0 (was 1.0.0), the first release with `DeepLClient`.

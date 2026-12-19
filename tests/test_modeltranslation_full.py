@@ -187,20 +187,18 @@ class TestModeltranslationBackendWithDB:
         )
 
         # All items should have non-empty source_text
-        # This tests the double-check at lines 158-160
         assert all(item["source_text"] for item in items)
 
     def test_backend_gather_skips_instance_with_all_empty_source_fields(self, mocker):
         """Test that instances with no populated source fields are skipped."""
         backend = ModeltranslationBackend(target_lang="nl")
 
-        # Create an article, then empty out every source of content in memory:
-        # all language fields and the original columns
+        # Create an article, then empty out every source language field in
+        # memory
         article = Article.objects.create(title="tmp", content="tmp")
         for field in ("title", "content", "description"):
             for lang in ("en", "de"):
                 setattr(article, f"{field}_{lang}", None)
-            article.__dict__[field] = None
 
         # Fake queryset that yields our empty article no matter how the
         # chain is composed, simulating a TOCTOU where data changed after
@@ -256,164 +254,111 @@ class TestModeltranslationBackendWithDB:
         assert "Plain QS Title" in source_texts
         assert "Plain QS Content" in source_texts
 
-    def test_backend_gather_finds_legacy_rows_original_column_only(self):
-        """Regression test for #251: rows whose content lives only in the
-        original column (e.g. data predating modeltranslation, never passed
-        through update_translation_fields) must still be discovered."""
+    def test_backend_original_column_only_rows_reported_not_gathered(self):
+        """The original column is undetermined once a field is registered
+        with modeltranslation, so text only there is never a source (#300).
+        Such rows (predating modeltranslation) are reported per field
+        instead, so the command can point to update_translation_fields."""
         backend = ModeltranslationBackend(target_lang="nl")
 
-        article = Article.objects.create(title="Legacy Title", content="Legacy Content")
-        # Simulate legacy data: language columns empty, content only in the
-        # original columns (queryset.update() bypasses the descriptor sync)
-        Article.objects.filter(pk=article.pk).update(
-            title_en=None, title_de=None, content_en=None, content_de=None
-        )
+        legacy = Article.objects.create(title="Legacy Title", content="c")
+        Article.objects.filter(pk=legacy.pk).update(title_en=None, title_de=None)
+        Article.objects.create(title="Synced Title", content="c")
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=True
         )
 
-        by_field = {item["field"]: item for item in items}
-        assert by_field["title"]["source_text"] == "Legacy Title"
-        assert by_field["content"]["source_text"] == "Legacy Content"
-        # Legacy rows are marked for default-language backfill on save
-        assert by_field["title"]["backfill_field"] == "title_en"
+        assert legacy.pk not in {
+            i["instance"].pk for i in items if i["field"] == "title"
+        }
+        assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
+
+    def test_backend_overwritten_row_not_unsynced(self):
+        """An --overwrite run writes only the language column, so the
+        original column keeps an older value no language column has. The
+        row is still synced: it is not reported, and is still translated
+        into the default language."""
+        from django.utils import translation
+
+        with translation.override("nl"):
+            article = Article.objects.create(title="Hallo", content="c")
+        ModeltranslationBackend(target_lang="nl").apply_translations(
+            [
+                {
+                    "instance": article,
+                    "target_field": "title_nl",
+                    "translation": "Hallo opnieuw",
+                }
+            ],
+            dry_run=False,
+        )
+        raw = Article.objects.rewrite(False).values("title", "title_nl")
+        assert raw.get(pk=article.pk) == {"title": "Hallo", "title_nl": "Hallo opnieuw"}
+
+        en_backend = ModeltranslationBackend(target_lang="en")
+        assert en_backend.find_unsynced_fields([Article]) == []
+        items = en_backend.gather_translatable_content([Article], only_empty=True)
+        assert [i["source_text"] for i in items if i["field"] == "title"] == [
+            "Hallo opnieuw"
+        ]
+
+    def test_backend_find_unsynced_fields_none(self):
+        """Rows saved through modeltranslation are never reported."""
+        backend = ModeltranslationBackend(target_lang="nl")
+
+        Article.objects.create(title="Synced Title", content="c")
+
+        assert backend.find_unsynced_fields() == []
 
     def test_backend_gather_skips_file_fields_entirely(self):
-        """Any FileField column — original or per-language — holds a raw
-        path string; none may ever be shipped to a translation provider
-        (which would write prose into file columns). Text fields still
-        fall back to the original column."""
+        """Any FileField column holds a raw path string; none may ever be
+        shipped to a translation provider (which would write prose into
+        file columns), nor reported as unsynced."""
         from tests.models import Document
 
         backend = ModeltranslationBackend(target_lang="nl")
 
         doc = Document.objects.create(name="Manual", attachment="docs/manual.pdf")
-        # Text language columns empty (legacy row); the per-language file
-        # column populated, as the descriptor sync produces on every save
-        Document.objects.filter(pk=doc.pk).update(
-            name_en=None,
-            name_de=None,
-            attachment_en="docs/manual.pdf",
-            attachment_de=None,
-        )
+        Document.objects.filter(pk=doc.pk).update(attachment_en=None)
 
         items = backend.gather_translatable_content(
             model_list=[Document], only_empty=True
         )
 
         fields = {item["field"] for item in items}
-        assert "name" in fields  # text falls back to the original column
-        assert "attachment" not in fields  # file path is never a source text
+        assert "name" in fields
+        assert "attachment" not in fields
+        assert backend.find_unsynced_fields([Document]) == []
 
-    def test_backend_apply_translations_backfills_default_language(self):
-        """Applying a translation sourced from the original column also syncs
-        the default-language column, like update_translation_fields would."""
-        backend = ModeltranslationBackend(target_lang="nl")
+    def test_backend_target_default_language_saved_under_other_language(self):
+        """Regression test for #300: a row saved while another language was
+        active has that language's text in the original column. It must
+        still be translated into the empty default-language column, and
+        only that column is written."""
+        from django.utils import translation
 
-        article = Article.objects.create(title="Legacy Title", content="c")
-        Article.objects.filter(pk=article.pk).update(title_en=None)
+        backend = ModeltranslationBackend(target_lang="en")
+
+        with translation.override("nl"):
+            article = Article.objects.create(title="Hallo wereld", content="c")
+        raw = Article.objects.rewrite(False).values("title", "title_en")
+        assert raw.get(pk=article.pk) == {"title": "Hallo wereld", "title_en": None}
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=True
         )
         title_item = next(i for i in items if i["field"] == "title")
+        assert title_item["source_text"] == "Hallo wereld"
+        assert title_item["source_lang"] == "nl"
 
         backend.apply_translations(
-            [{**title_item, "translation": "NL Titel"}],
-            dry_run=False,
+            [{**title_item, "translation": "Hello world"}], dry_run=False
         )
 
         article.refresh_from_db()
-        assert article.title_nl == "NL Titel"
-        assert article.title_en == "Legacy Title"  # backfilled
-
-    def test_backend_gather_target_is_default_language(self):
-        """When translating INTO the default language, rows whose original
-        column already holds the (default-language) value are skipped instead
-        of being relay-translated from another language column; rows without
-        it are translated from the other languages."""
-        backend = ModeltranslationBackend(target_lang="en")
-
-        # Row 1: pristine English in the original column, Dutch machine
-        # translation present. Must NOT be re-generated from Dutch.
-        legacy = Article.objects.create(title="tmp", content="c")
-        Article.objects.filter(pk=legacy.pk).rewrite(False).update(
-            title="Pristine English", title_en=None, title_nl="Machine Dutch"
-        )
-
-        # Row 2: no English anywhere, Dutch content only. Should be
-        # translated from Dutch.
-        dutch_only = Article.objects.create(title="tmp2", content="c")
-        Article.objects.filter(pk=dutch_only.pk).rewrite(False).update(
-            title="", title_en=None, title_nl="Alleen Nederlands"
-        )
-
-        items = backend.gather_translatable_content(
-            model_list=[Article], only_empty=True
-        )
-
-        title_items = {i["instance"].pk: i for i in items if i["field"] == "title"}
-        assert legacy.pk not in title_items
-        assert title_items[dutch_only.pk]["source_text"] == "Alleen Nederlands"
-
-    def test_backend_apply_syncs_original_column_at_default_language(self):
-        """Translating INTO the default language must also fill the original
-        column — the authoritative default-language store for raw SQL,
-        .values() and rewrite(False) consumers. Otherwise the row would
-        also be re-matched (and re-translated) on every overwrite run."""
-        backend = ModeltranslationBackend(target_lang="en")
-
-        article = Article.objects.create(title="tmp", content="c")
-        Article.objects.filter(pk=article.pk).rewrite(False).update(
-            title="", title_en=None, title_nl="Alleen Nederlands"
-        )
-
-        items = backend.gather_translatable_content(
-            model_list=[Article], only_empty=True
-        )
-        title_item = next(i for i in items if i["field"] == "title")
-
-        backend.apply_translations(
-            [{**title_item, "translation": "English Title"}],
-            dry_run=False,
-        )
-
-        assert (
-            Article.objects.filter(pk=article.pk)
-            .rewrite(False)
-            .values_list("title_en", flat=True)
-            .get()
-            == "English Title"
-        )
-        # The raw original column received the same value
-        assert (
-            Article.objects.filter(pk=article.pk)
-            .rewrite(False)
-            .values_list("title", flat=True)
-            .get()
-            == "English Title"
-        )
-
-    def test_backend_apply_backfill_field_requires_source_text(self):
-        """An item carrying backfill_field but no source_text is rejected
-        up front with a clear error instead of failing mid-apply."""
-        backend = ModeltranslationBackend(target_lang="nl")
-
-        article = Article.objects.create(title="Hello", content="World")
-
-        with pytest.raises(ValueError, match="missing source_text"):
-            backend.apply_translations(
-                [
-                    {
-                        "instance": article,
-                        "target_field": "title_nl",
-                        "translation": "Hallo",
-                        "backfill_field": "title_en",
-                    }
-                ],
-                dry_run=False,
-            )
+        assert article.title_en == "Hello world"
+        assert article.title_nl == "Hallo wereld"
 
     def test_backend_gather_dedupes_duplicate_models(self):
         """--models 'Article tests.Article' resolves to the same class twice;
@@ -450,25 +395,49 @@ class TestModeltranslationBackendWithDB:
         backend = ModeltranslationBackend(target_lang="nl")
         assert backend.apply_translations([], dry_run=False) == 0
 
-    def test_backend_original_column_outranks_other_languages(self):
-        """When the default-language column is empty, the original column is
-        used in its place (mirroring update_translation_fields), so the
-        default-language original outranks other languages' columns — which
-        may themselves be machine translations."""
-        backend = ModeltranslationBackend(target_lang="nl")
+    def test_backend_overwrite_never_replaces_default_language(self):
+        """--overwrite into the default language only fills empty columns:
+        default-language text is the source, and re-translating it from
+        (possibly machine-translated) other languages would degrade it."""
+        backend = ModeltranslationBackend(target_lang="en")
 
-        article = Article.objects.create(title="Original English", content="c")
-        Article.objects.filter(pk=article.pk).update(
-            title_en=None, title_de="Deutscher Titel"
+        authored = Article.objects.create(title="Original English", content="c")
+        Article.objects.filter(pk=authored.pk).update(title_de="Maschinell")
+        missing = Article.objects.create(title="tmp", content="c")
+        Article.objects.filter(pk=missing.pk).update(title_en=None, title_de="Haus")
+
+        items = backend.gather_translatable_content(
+            model_list=[Article], only_empty=False
         )
+
+        title_pks = {i["instance"].pk for i in items if i["field"] == "title"}
+        assert title_pks == {missing.pk}
+
+    def test_backend_original_column_not_used_as_default_language(self):
+        """Regression test for #300: when the default-language column is
+        empty, the original column (holding Dutch, the language active at
+        save time) must not be sent as English text, nor copied into the
+        English column."""
+        from django.utils import translation
+
+        backend = ModeltranslationBackend(target_lang="de")
+
+        with translation.override("nl"):
+            article = Article.objects.create(title="Hallo wereld", content="c")
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=True
         )
+        title_item = next(i for i in items if i["field"] == "title")
+        assert title_item["source_lang"] == "nl"
 
-        title_items = [i for i in items if i["field"] == "title"]
-        assert title_items[0]["source_text"] == "Original English"
-        assert title_items[0]["backfill_field"] == "title_en"
+        backend.apply_translations(
+            [{**title_item, "translation": "Hallo Welt"}], dry_run=False
+        )
+
+        article.refresh_from_db()
+        assert article.title_de == "Hallo Welt"
+        assert article.title_en is None
 
     def test_backend_default_language_preferred_regardless_of_lang_order(self):
         """The default language must be the preferred source even when it
@@ -482,19 +451,15 @@ class TestModeltranslationBackendWithDB:
         backend.available_langs = ["de", "en", "nl"]
 
         article = Article.objects.create(title="Original English", content="c")
-        Article.objects.filter(pk=article.pk).update(
-            title_en=None, title_de="Maschinell übersetzt"
-        )
+        Article.objects.filter(pk=article.pk).update(title_de="Maschinell übersetzt")
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=True
         )
 
         title_items = [i for i in items if i["field"] == "title"]
-        # The pristine original-column English wins over the German column,
-        # and the legacy row is still marked for backfill
         assert title_items[0]["source_text"] == "Original English"
-        assert title_items[0]["backfill_field"] == "title_en"
+        assert title_items[0]["source_lang"] == "en"
 
     def test_backend_apply_translations_multiple_fields_same_row(self):
         """Regression test for #251: gather returns a separate instance copy
@@ -570,17 +535,12 @@ class TestModeltranslationBackendWithDB:
         # target_lang="nl", so source_langs = ["en", "de"]
         backend = ModeltranslationBackend(target_lang="nl")
 
-        # Create article with en (language column AND original column, which
-        # stands in for the default language) empty but de populated.
-        # rewrite(False) keeps modeltranslation from redirecting the plain
-        # field names to the active language.
+        # Create article with en empty but de populated
         article = Article.objects.create(title="placeholder", content="placeholder")
-        Article.objects.filter(pk=article.pk).rewrite(False).update(
-            title="",
+        Article.objects.filter(pk=article.pk).update(
             title_en="",
             title_de="Deutscher Titel",
             title_nl="",
-            content="",
             content_en="",
             content_de="Deutscher Inhalt",
             content_nl="",
