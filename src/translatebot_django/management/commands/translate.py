@@ -1084,6 +1084,8 @@ class Command(BaseCommand):
                     provider=provider,
                     model_names=models_arg,
                     context=context,
+                    # Language-independent: warn once per run, not per language
+                    warn_unsynced=lang == target_langs[0],
                 )
                 total_model_fields_found += model_stats["model_fields_found"]
                 total_model_fields_translated += model_stats["model_fields_translated"]
@@ -1523,6 +1525,7 @@ class Command(BaseCommand):
         provider,
         model_names=None,
         context=None,
+        warn_unsynced=True,
     ):
         """Translate django-modeltranslation model fields.
 
@@ -1543,6 +1546,21 @@ class Command(BaseCommand):
                 models_to_translate = backend.parse_model_names(model_names)
             except ValueError as e:
                 raise CommandError(str(e)) from e
+
+        unsynced = (
+            backend.find_unsynced_fields(models_to_translate) if warn_unsynced else []
+        )
+        for model, field_name, count in unsynced:
+            self.stdout.write(
+                self.style.WARNING(
+                    f"⚠️  {model.__name__}.{field_name}: {count} row(s) have text "
+                    f"only in the original '{field_name}' column and are skipped. "
+                    "modeltranslation's update_translation_fields command copies "
+                    "it into the default-language column, but in every row where "
+                    "that column is empty: rows saved in another language would "
+                    "get that language's text."
+                )
+            )
 
         # Gather translatable content
         self.stdout.write("🔍 Gathering translatable model fields...")
@@ -1619,9 +1637,6 @@ class Command(BaseCommand):
                             translation,
                             item["source_text"],
                         )
-                        # Pass the gathered item through whole: apply needs
-                        # field/source_text for original-column syncing on
-                        # top of instance/target_field/backfill_field.
                         batch_items.append({**item, "translation": translation})
 
                         model_name = item["model"].__name__

@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from django.apps import apps
 from django.db import transaction
-from django.db.models import F, FileField, Q, SlugField
+from django.db.models import FileField, Q, SlugField
 from django.utils.text import slugify
 
 
@@ -34,11 +34,6 @@ class ModeltranslationBackend:
 
         self.translator = translator
         self.target_lang = target_lang
-        # modeltranslation stores the default-language value in the original
-        # column; the <field>_<default_lang> column is only a mirror that gets
-        # synced on descriptor-mediated saves. Rows created before
-        # modeltranslation was installed (or written via update()/imports)
-        # have their default-language content only in the original column.
         self.default_lang = mt_settings.DEFAULT_LANGUAGE
         # Use modeltranslation's own (import-time) language list: these are
         # the languages it actually created columns for. Reading Django
@@ -176,29 +171,81 @@ class ModeltranslationBackend:
     def _plain_queryset(self, model):
         """
         Queryset with modeltranslation's lookup rewriting disabled, so
-        original-column conditions and updates aren't redirected to the
-        active language. A custom manager may return a plain QuerySet
-        without ``rewrite``; that needs no disabling.
+        original-column conditions aren't redirected to the active
+        language. A custom manager may return a plain QuerySet without
+        ``rewrite``; that needs no disabling.
         """
         queryset = model.objects.all()
         if hasattr(queryset, "rewrite"):
             queryset = queryset.rewrite(False)
         return queryset
 
+    def _models(self, model_list):
+        """
+        The models to process (None = all registered models), deduped in
+        order: duplicate --models arguments (e.g. "Article tests.Article")
+        resolve to the same class and would otherwise be processed twice.
+        """
+        return list(dict.fromkeys(model_list or self.get_all_registered_models()))
+
+    def _text_fields(self, model):
+        """
+        Registered fields whose columns hold translatable text. A
+        FileField/ImageField column holds a raw path string; shipping one
+        to a translation provider would write prose into file columns.
+        """
+        return [
+            field_name
+            for field_name in self.get_translatable_fields(model)
+            if not isinstance(model._meta.get_field(field_name), FileField)
+        ]
+
+    def find_unsynced_fields(self, model_list=None):
+        """
+        Find fields with rows whose text is only in the original column.
+
+        modeltranslation leaves the original column undetermined once a
+        field is registered (on save it receives the active language's
+        value), so it is never used as a translation source. Rows that
+        predate modeltranslation keep their text only there until
+        modeltranslation's ``update_translation_fields`` command copies it
+        into the default-language column; until then, they are invisible
+        to translation.
+
+        Args:
+            model_list: List of model classes to check (None = all registered models)
+
+        Returns:
+            list: ``(model, field_name, row_count)`` tuples
+        """
+        unsynced = []
+        for model in self._models(model_list):
+            for field_name in self._text_fields(model):
+                q_unsynced = _q_has_content(field_name)
+                for lang in self.available_langs:
+                    q_unsynced &= _q_is_empty(
+                        self._localized_fieldname(field_name, lang)
+                    )
+                count = self._plain_queryset(model).filter(q_unsynced).count()
+                if count:
+                    unsynced.append((model, field_name, count))
+        return unsynced
+
     def gather_translatable_content(self, model_list=None, only_empty=True):
         """
         Gather all model field content that needs translation.
 
         The default language is the preferred source — the other languages'
-        columns may themselves be machine translations. Its value is
-        resolved the way modeltranslation's ``update_translation_fields``
-        command would: when the ``<field>_<default_lang>`` column is empty,
-        the original column is used in its place (and reported via
-        ``backfill_field`` so it can be synced on save).
+        columns may themselves be machine translations. Only the
+        ``<field>_<lang>`` columns are read; the original column is
+        undetermined (see ``find_unsynced_fields``).
 
         Args:
             model_list: List of model classes to process (None = all registered models)
-            only_empty: If True, only gather fields with empty target language values
+            only_empty: If True, only gather fields with empty target language
+                values. Default-language values are never overwritten: they
+                are the source text, and the other languages may themselves
+                be machine translations of them.
 
         Returns:
             list: List of dicts with keys:
@@ -208,15 +255,7 @@ class ModeltranslationBackend:
                 - target_field: Target language field name
                 - source_text: Text to translate
                 - source_lang: Language code of the source text
-                - backfill_field: Default-language field name to sync with
-                  the source text when translations are applied (or None)
         """
-        models = model_list or self.get_all_registered_models()
-        # Dedupe, preserving order: duplicate --models arguments (e.g.
-        # "Article tests.Article") resolve to the same class and would
-        # otherwise emit every item twice.
-        models = list(dict.fromkeys(models))
-
         source_langs = [
             lang for lang in self.available_langs if lang != self.target_lang
         ]
@@ -230,14 +269,8 @@ class ModeltranslationBackend:
 
         translatable_items = []
 
-        for model in models:
-            for field_name in self.get_translatable_fields(model):
-                # A FileField/ImageField column — original or per-language —
-                # holds a raw path string; shipping one to a translation
-                # provider would write prose into file columns.
-                if isinstance(model._meta.get_field(field_name), FileField):
-                    continue
-
+        for model in self._models(model_list):
+            for field_name in self._text_fields(model):
                 target_field = self.get_target_field_name(field_name)
                 lang_fields = [
                     self._localized_fieldname(field_name, lang) for lang in source_langs
@@ -249,51 +282,21 @@ class ModeltranslationBackend:
                 for lang_field in lang_fields:
                     q_content |= _q_has_content(lang_field)
 
-                # The original column holds the default-language value for
-                # rows never saved through the modeltranslation descriptor.
-                if self.default_lang in source_langs:
-                    q_content |= _q_has_content(field_name)
-
-                # Narrow the query to the columns actually read; field_name
-                # must stay in the list because the fallback below reads it
-                # from __dict__, where deferred columns are absent.
-                queryset = self._plain_queryset(model).only(
-                    field_name, target_field, *lang_fields
-                )
+                # Narrow the query to the columns actually read
+                queryset = self._plain_queryset(model).only(target_field, *lang_fields)
                 queryset = queryset.filter(q_content)
 
-                if only_empty:
+                if only_empty or self.target_lang == self.default_lang:
                     # Only translate where target field is empty or null
                     queryset = queryset.filter(_q_is_empty(target_field))
 
-                if self.target_lang == self.default_lang:
-                    # The original column IS the default-language value.
-                    # A row with content there already has its target text;
-                    # machine-translating it from another (possibly machine-
-                    # translated) language column would only degrade it.
-                    queryset = queryset.filter(_q_is_empty(field_name))
-
                 for instance in queryset:
                     # Get source text from the first populated language
-                    # field, default language first. The default language
-                    # checks the original column as well: it holds the
-                    # default-language value for rows never saved through
-                    # the modeltranslation descriptor.
+                    # field, default language first.
                     source_text = None
                     source_lang = None
-                    backfill_field = None
                     for lang, lang_field in zip(source_langs, lang_fields, strict=True):
                         text = getattr(instance, lang_field, None)
-                        if not text and lang == self.default_lang:
-                            # Read the original column from __dict__ to bypass
-                            # the descriptor, which would resolve to the
-                            # active language instead of the raw column value.
-                            text = instance.__dict__.get(field_name)
-                            if text:
-                                # Sync the default-language column on save,
-                                # like modeltranslation's
-                                # update_translation_fields command does.
-                                backfill_field = lang_field
                         if text:  # Found a populated source field
                             source_text = text
                             source_lang = lang
@@ -308,7 +311,6 @@ class ModeltranslationBackend:
                                 "target_field": target_field,
                                 "source_text": str(source_text),
                                 "source_lang": source_lang,
-                                "backfill_field": backfill_field,
                             }
                         )
 
@@ -323,28 +325,12 @@ class ModeltranslationBackend:
                 - instance: Model instance
                 - target_field: Target field name
                 - translation: Translated text
-                - field (optional): Source field name; when translating into
-                  the default language it is used to keep the original
-                  column in sync with the new default-language value
-                - backfill_field (optional): Default-language field to fill
-                  with the item's source text; requires source_text
-                - source_text (optional): Source text the translation was
-                  made from, written to backfill_field
             dry_run: If True, don't actually save to database
 
         Returns:
             int: Number of distinct model fields updated (duplicate items
             for the same row and field count once)
         """
-        # Validate before mutating any instance, so a bad item can't leave
-        # earlier items half-applied in memory.
-        for item in translation_items:
-            if item.get("backfill_field") and item.get("source_text") is None:
-                raise ValueError(
-                    "translation item with backfill_field "
-                    f"'{item['backfill_field']}' is missing source_text"
-                )
-
         if dry_run:
             # Report what a real run would write: duplicate items for the
             # same row and field collapse into a single update.
@@ -364,41 +350,14 @@ class ModeltranslationBackend:
         # consolidate onto one canonical instance per (model, pk). Passing
         # duplicate pks to bulk_update would let one copy's stale loaded
         # values overwrite another copy's translation.
-        by_model = defaultdict(dict)  # model -> pk -> row dict
-
+        by_model = defaultdict(dict)  # model -> pk -> (instance, target fields)
         for item in translation_items:
             instance = item["instance"]
-            target_field = item["target_field"]
-
-            rows = by_model[instance.__class__]
-            row = rows.setdefault(
-                instance.pk,
-                {
-                    "instance": instance,
-                    "translated": set(),
-                    "write_fields": set(),
-                    "mirror_fields": set(),
-                },
+            canonical, fields = by_model[instance.__class__].setdefault(
+                instance.pk, (instance, set())
             )
-            canonical = row["instance"]
-            setattr(canonical, target_field, item["translation"])
-            row["translated"].add(target_field)
-            row["write_fields"].add(target_field)
-
-            backfill_field = item.get("backfill_field")
-            if backfill_field:
-                setattr(canonical, backfill_field, item["source_text"])
-                row["write_fields"].add(backfill_field)
-
-            # When translating INTO the default language, the original
-            # column — the authoritative default-language store — must
-            # receive the new value as well. bulk_update can't write it
-            # safely (reading the field goes through the modeltranslation
-            # descriptor, which resolves to the active language), so mirror
-            # it with a raw column-to-column UPDATE below.
-            field_name = item.get("field")
-            if field_name and self.target_lang == self.default_lang:
-                row["mirror_fields"].add((field_name, target_field))
+            setattr(canonical, item["target_field"], item["translation"])
+            fields.add(item["target_field"])
 
         updated_count = 0
         for model_cls, rows in by_model.items():
@@ -407,20 +366,13 @@ class ModeltranslationBackend:
             # leak a stale loaded value into a field it wasn't translated
             # for (e.g. one already translated in an earlier batch).
             field_groups = defaultdict(list)  # field -> [instances]
-            mirror_groups = defaultdict(list)  # (field, target_field) -> [pks]
-            for row in rows.values():
-                updated_count += len(row["translated"])
-                for field in row["write_fields"]:
-                    field_groups[field].append(row["instance"])
-                for mirror in row["mirror_fields"]:
-                    mirror_groups[mirror].append(row["instance"].pk)
+            for canonical, fields in rows.values():
+                updated_count += len(fields)
+                for field in fields:
+                    field_groups[field].append(canonical)
 
             with transaction.atomic():
                 for field, instances in field_groups.items():
                     model_cls.objects.bulk_update(instances, [field])
-                for (field_name, target_field), pks in mirror_groups.items():
-                    self._plain_queryset(model_cls).filter(pk__in=pks).update(
-                        **{field_name: F(target_field)}
-                    )
 
         return updated_count
