@@ -1553,8 +1553,10 @@ class Command(BaseCommand):
         for model, field_name, count in unsynced:
             self.stdout.write(
                 self.style.WARNING(
-                    f"⚠️  {model.__name__}.{field_name}: {count} row(s) have text "
-                    f"only in the original '{field_name}' column and are skipped. "
+                    f"⚠️  {model.__name__}.{field_name}: {count} row(s) have an "
+                    f"empty default-language column and text in the original "
+                    f"'{field_name}' column that no language column has. That "
+                    "text is skipped. "
                     "modeltranslation's update_translation_fields command copies "
                     "it into the default-language column, but in every row where "
                     "that column is empty: rows saved in another language would "

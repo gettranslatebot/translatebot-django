@@ -4,7 +4,7 @@ from collections import defaultdict
 
 from django.apps import apps
 from django.db import transaction
-from django.db.models import FileField, Q, SlugField
+from django.db.models import F, FileField, Q, SlugField
 from django.utils.text import slugify
 
 
@@ -202,15 +202,16 @@ class ModeltranslationBackend:
 
     def find_unsynced_fields(self, model_list=None):
         """
-        Find fields with rows whose text is only in the original column.
+        Find fields with rows whose default-language text may be skipped.
 
         modeltranslation leaves the original column undetermined once a
         field is registered (on save it receives the active language's
-        value), so it is never used as a translation source. Rows that
-        predate modeltranslation keep their text only there until
-        modeltranslation's ``update_translation_fields`` command copies it
-        into the default-language column; until then, they are invisible
-        to translation.
+        value), so it is never used as a translation source. A row whose
+        default-language column is empty while its original column holds
+        text that no language column has was never saved through
+        modeltranslation: it predates it, or was written by
+        ``queryset.update()`` or an import. That text is likely the
+        default-language value, and is skipped.
 
         Args:
             model_list: List of model classes to check (None = all registered models)
@@ -221,11 +222,13 @@ class ModeltranslationBackend:
         unsynced = []
         for model in self._models(model_list):
             for field_name in self._text_fields(model):
-                q_unsynced = _q_has_content(field_name)
+                q_unsynced = _q_has_content(field_name) & _q_is_empty(
+                    self._localized_fieldname(field_name, self.default_lang)
+                )
                 for lang in self.available_langs:
-                    q_unsynced &= _q_is_empty(
-                        self._localized_fieldname(field_name, lang)
-                    )
+                    if lang != self.default_lang:
+                        lang_field = self._localized_fieldname(field_name, lang)
+                        q_unsynced &= ~Q(**{field_name: F(lang_field)})
                 count = self._plain_queryset(model).filter(q_unsynced).count()
                 if count:
                     unsynced.append((model, field_name, count))

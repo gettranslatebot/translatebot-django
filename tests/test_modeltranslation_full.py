@@ -274,6 +274,25 @@ class TestModeltranslationBackendWithDB:
         }
         assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
 
+    def test_backend_find_unsynced_fields_partly_legacy_rows(self):
+        """A row written outside modeltranslation (e.g. an import via
+        update()) can have other language columns filled while its
+        default-language text is only in the original column. Rows saved
+        through modeltranslation under another language hold that
+        language's text there, and aren't reported."""
+        from django.utils import translation
+
+        backend = ModeltranslationBackend(target_lang="nl")
+
+        imported = Article.objects.create(title="Pristine English", content="c")
+        Article.objects.filter(pk=imported.pk).update(
+            title_en=None, title_de="Maschinell"
+        )
+        with translation.override("nl"):
+            Article.objects.create(title="Hallo wereld", content="c")
+
+        assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
+
     def test_backend_find_unsynced_fields_none(self):
         """Rows saved through modeltranslation are never reported."""
         backend = ModeltranslationBackend(target_lang="nl")
