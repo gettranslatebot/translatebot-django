@@ -454,6 +454,6 @@ def test_translate_command_models_warns_about_unsynced_rows(settings, mock_env_a
 
     output = out.getvalue()
     # The check doesn't depend on the target language: warned once per run
-    assert output.count("Article.title: 1 row(s) have an empty default-language") == 1
+    assert output.count("Article.title: 1 row(s) have text only in the original") == 1
     assert "update_translation_fields" in output
     assert "No untranslated model fields found" in output

@@ -274,42 +274,34 @@ class TestModeltranslationBackendWithDB:
         }
         assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
 
-    def test_backend_find_unsynced_fields_partly_legacy_rows(self):
-        """A row written outside modeltranslation (e.g. an import via
-        update()) can have other language columns filled while its
-        default-language text is only in the original column. Rows saved
-        through modeltranslation under another language hold that
-        language's text there, and aren't reported."""
+    def test_backend_overwritten_row_not_unsynced(self):
+        """An --overwrite run writes only the language column, so the
+        original column keeps an older value no language column has. The
+        row is still synced: it is not reported, and is still translated
+        into the default language."""
         from django.utils import translation
 
-        backend = ModeltranslationBackend(target_lang="nl")
-
-        imported = Article.objects.create(title="Pristine English", content="c")
-        Article.objects.filter(pk=imported.pk).update(
-            title_en=None, title_de="Maschinell"
-        )
         with translation.override("nl"):
-            Article.objects.create(title="Hallo wereld", content="c")
-
-        assert backend.find_unsynced_fields([Article]) == [(Article, "title", 1)]
-
-    def test_backend_target_default_language_skips_unsynced_rows(self):
-        """Translating into the default language leaves unsynced rows'
-        default-language column empty: their default-language text is
-        likely in the original column, and a translation from another
-        language would hide it (and the warning) for good."""
-        backend = ModeltranslationBackend(target_lang="en")
-
-        imported = Article.objects.create(title="Pristine English", content="c")
-        Article.objects.filter(pk=imported.pk).update(
-            title_en=None, title_de="Maschinell"
+            article = Article.objects.create(title="Hallo", content="c")
+        ModeltranslationBackend(target_lang="nl").apply_translations(
+            [
+                {
+                    "instance": article,
+                    "target_field": "title_nl",
+                    "translation": "Hallo opnieuw",
+                }
+            ],
+            dry_run=False,
         )
+        raw = Article.objects.rewrite(False).values("title", "title_nl")
+        assert raw.get(pk=article.pk) == {"title": "Hallo", "title_nl": "Hallo opnieuw"}
 
-        items = backend.gather_translatable_content(
-            model_list=[Article], only_empty=True
-        )
-
-        assert not [i for i in items if i["field"] == "title"]
+        en_backend = ModeltranslationBackend(target_lang="en")
+        assert en_backend.find_unsynced_fields([Article]) == []
+        items = en_backend.gather_translatable_content([Article], only_empty=True)
+        assert [i["source_text"] for i in items if i["field"] == "title"] == [
+            "Hallo opnieuw"
+        ]
 
     def test_backend_find_unsynced_fields_none(self):
         """Rows saved through modeltranslation are never reported."""
@@ -407,14 +399,12 @@ class TestModeltranslationBackendWithDB:
         """--overwrite into the default language only fills empty columns:
         default-language text is the source, and re-translating it from
         (possibly machine-translated) other languages would degrade it."""
-        from django.utils import translation
-
         backend = ModeltranslationBackend(target_lang="en")
 
         authored = Article.objects.create(title="Original English", content="c")
         Article.objects.filter(pk=authored.pk).update(title_de="Maschinell")
-        with translation.override("de"):
-            missing = Article.objects.create(title="Haus", content="c")
+        missing = Article.objects.create(title="tmp", content="c")
+        Article.objects.filter(pk=missing.pk).update(title_en=None, title_de="Haus")
 
         items = backend.gather_translatable_content(
             model_list=[Article], only_empty=False
